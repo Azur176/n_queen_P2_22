@@ -1,6 +1,7 @@
+#include <algorithm>
 #include <array>
 #include <cstdint>
-#include <memory>
+#include <cstdlib>
 #include <utility>
 #include <vector>
 
@@ -259,114 +260,96 @@ struct SmallD4Solver {
   }
 };
 
-struct Layout {
-  Word diagonals;
-  Mask path;
-};
-
-struct StripGroup {
-  Layout items[6];
-  unsigned size;
-};
-
 template <int Height>
 struct HalfLayouts {
-  static constexpr unsigned capacity = (Height == 5) ? 128 : 728;
+  static constexpr unsigned capacity = Height == 5 ? 120 : 720;
   Mask diagonals[capacity];
   Mask paths[capacity];
   unsigned size;
 };
 
 template <int N>
-struct PendingNormalOrbits {
-  static constexpr unsigned kStackCap = (N == 10) ? 256 : (N == 11 ? 800 : 128);
-  struct Block {
-    std::unique_ptr<Block> previous;
-    std::array<Word, 256> paths;
-    unsigned used = 0;
+struct StripSearchFast {
+  struct Layout {
+    Word first;
+    std::array<Word, 1 + ((N - N / 2) / 2 - (N / 2) / 2)> shifted;
+    template <int Height>
+    __attribute__((always_inline)) inline Word second() const {
+      return shifted[Height / 2 - N / 4];
+    }
   };
-  std::array<Word, kStackCap> stackPaths;
-  unsigned stackUsed = 0;
-  std::unique_ptr<Block> last;
-  std::size_t total = 0;
+  struct StripGroup {
+    Layout items[6];
+    unsigned size;
+  };
 
-  __attribute__((always_inline)) inline void add(Word hit) {
-    if (stackUsed < kStackCap) {
-      stackPaths[stackUsed++] = hit;
-      return;
-    }
-    if (!last || last->used == last->paths.size()) {
-      std::unique_ptr<Block> next(new Block);
-      next->previous = std::move(last);
-      last = std::move(next);
-    }
-    last->paths[last->used++] = hit;
-  }
-
-  Results expand() {
-    Results results;
-    results.reserve(total);
-    auto emit = [&](Word hit) {
-      Word path = hit;
-      const unsigned images = static_cast<unsigned>(hit >> (4 * N));
-      std::array<int, N> rows;
-      for (auto& c : rows) {
-        c = static_cast<int>(path & 15u);
-        path >>= 4;
-      }
-      results.emplace_back(rows.begin(), rows.end());
-      if (images & 4u) results.emplace_back(rows.rbegin(), rows.rend());
-      if (images & 2u) {
-        for (auto& c : rows) c = N - 1 - c;
-        results.emplace_back(rows.begin(), rows.end());
-        if (images & 8u) results.emplace_back(rows.rbegin(), rows.rend());
-      }
-    };
-    while (last) {
-      for (unsigned i = 1; i < last->used; ++i) emit(last->paths[i]);
-      const Word finalPath = last->paths[0];
-      auto prev = std::move(last->previous);
-      last = std::move(prev);
-      emit(finalPath);
-    }
-    for (unsigned i = 0; i < stackUsed; ++i) emit(stackPaths[i]);
-    return results;
-  }
-};
-
-template <int N>
-struct StripSearchNormal {
   static constexpr Mask board = (1u << N) - 1u;
-  std::array<std::uint8_t, 1u << N> index{};
-  std::array<StripGroup, 1 + (N == 12 ? 0 : N * (N - 1) / 2) + N * (N - 1) * (N - 2) / 6> groups;
-  unsigned groupCount = 0;
+  static constexpr int kBits0 = (N == 12) ? 6 : 5;
+  static constexpr int kBits1 = (N == 12) ? 6 : 5;
+  static constexpr int kBits2 = (N == 10) ? 4 : 5;
+  static constexpr int kBits3 = (N == 10) ? 4 : 5;
+  static constexpr int kShift1 = kBits0;
+  static constexpr int kShift2 = kBits0 + kBits1;
+  static constexpr int kShift3 = kBits0 + kBits1 + kBits2;
+  static constexpr Mask kMask0 = (1u << kBits0) - 1u;
+  static constexpr Mask kMask1 = (1u << kBits1) - 1u;
+  static constexpr Mask kMask2 = (1u << kBits2) - 1u;
+
+  std::uint8_t index[1u << N];
+  StripGroup groups[1 + (N == 12 ? 0 : N * (N - 1) / 2) + N * (N - 1) * (N - 2) / 6];
+  unsigned groupCount;
   HalfLayouts<N / 2> top;
   HalfLayouts<N - N / 2> bottom;
+  Word planes[32];
+  Word blk0[1u << kBits0];
+  Word blk1[1u << kBits1];
+  Word blk2[1u << kBits2];
+  Word blk3[1u << kBits3];
+  Word orbits[4096];
 
-  void generateShortStrips(int row, Mask used, Word diagonals, Mask path,
-                           Word reversedDiagonals, Mask reversedPath) {
-    if (row >= 2 && path < reversedPath) {
-      if constexpr (N == 12) {
-        if (row == 3) {
-          auto& g = groups[index[used]];
-          g.items[g.size++] = {reversedDiagonals, reversedPath};
-          g.items[g.size++] = {diagonals, path};
-        }
-      } else {
-        auto& g = groups[index[used]];
-        g.items[g.size++] = {reversedDiagonals, reversedPath};
-        g.items[g.size++] = {diagonals, path};
-      }
+  void prepareShortStrips() {
+    groupCount = 0;
+    Word ray[N];
+    for (int c = 0; c < N; ++c) {
+      ray[c] = (Word{1} << (2 * c)) | (Word{2} << (2 * (N - 1 - c)));
     }
-    if (row == 3) return;
-    for (Mask free = board ^ used; free; free &= free - 1u) {
-      const Mask bit = free & (0u - free);
-      const int col = ctz32(bit);
-      const Word d = ((Word(bit) << 32) | (1u << (N - 1 - col))) << row;
-      if (!(d & diagonals)) {
-        generateShortStrips(
-            row + 1, used | bit, diagonals | d, path | (col << (4 * row)),
-            (reversedDiagonals << 1) | (d >> row), (reversedPath << 4) | col);
+    auto store = [](StripGroup& group, Word attacks, Mask columns) {
+      auto& item = group.items[group.size++];
+      const Word path = Word(columns) << 36;
+      item.first = attacks | path;
+      for (unsigned i = 0; i < item.shifted.size(); ++i) {
+        const int offset = N / 4 + static_cast<int>(i);
+        item.shifted[i] = (attacks << (2 * offset)) | (path << (4 * offset));
+      }
+    };
+    for (int a = 0; a < N; ++a) {
+      for (int b = a + 1; b < N; ++b) {
+        const Mask pair = (1u << a) | (1u << b);
+        if constexpr (N != 12) {
+          index[pair] = static_cast<std::uint8_t>(++groupCount);
+          auto& two = groups[groupCount];
+          two.size = 0;
+          if (b - a > 1) {
+            store(two, ray[a] | (ray[b] << 2), static_cast<Mask>(a | (b << 4)));
+            store(two, ray[b] | (ray[a] << 2), static_cast<Mask>(b | (a << 4)));
+          }
+        }
+        for (int c = b + 1; c < N; ++c) {
+          index[pair | (1u << c)] = static_cast<std::uint8_t>(++groupCount);
+          auto& three = groups[groupCount];
+          three.size = 0;
+          auto middle = [&](int left, int mid, int right) {
+            if (right - left == 2 || std::abs(left - mid) == 1 || std::abs(right - mid) == 1) return;
+            const Word center = ray[mid] << 2;
+            store(three, ray[left] | center | (ray[right] << 4),
+                  static_cast<Mask>(left | (mid << 4) | (right << 8)));
+            store(three, ray[right] | center | (ray[left] << 4),
+                  static_cast<Mask>(right | (mid << 4) | (left << 8)));
+          };
+          middle(a, b, c);
+          middle(b, a, c);
+          middle(a, c, b);
+        }
       }
     }
   }
@@ -385,18 +368,20 @@ struct StripSearchNormal {
         for (unsigned j = 0; j < lowerGroup.size; j += 2) {
           for (unsigned i = 0; i < upperGroup.size; i += 2) {
             auto combine = [&](unsigned upper, unsigned lower) {
-              const auto u = upperGroup.items[upper], l = lowerGroup.items[lower];
-              const Word d = l.diagonals << (Height / 2);
+              const Word u = upperGroup.items[upper].first;
+              const Word l = lowerGroup.items[lower].template second<Height>();
               const unsigned k = result.size;
-              const bool valid = (d & u.diagonals) == 0;
-              const Word attacks = (d | u.diagonals) >> shift;
-              result.diagonals[k] = ((attacks >> 16) & 0x7fff0000u) | (attacks & 0x7fffu);
-              result.paths[k] = u.path | (l.path << (4 * (Height / 2)));
+              const bool valid = (u & l) == 0;
+              constexpr Mask crossing = (1u << (2 * (N - 1))) - 1u;
+              const Word joined = u | l;
+              result.diagonals[k] = Mask(joined >> (2 * shift)) & crossing;
+              result.paths[k] = static_cast<Mask>(joined >> 36);
               if constexpr (Height % 2 == 0) {
-                const auto ru = upperGroup.items[upper ^ 1], rl = lowerGroup.items[lower ^ 1];
-                const Word rev = (rl.diagonals | (ru.diagonals << (Height / 2))) >> shift;
-                result.diagonals[k + 1] = ((rev >> 16) & 0x7fff0000u) | (rev & 0x7fffu);
-                result.paths[k + 1] = rl.path | (ru.path << (4 * (Height / 2)));
+                const Word rev =
+                    lowerGroup.items[lower ^ 1].first |
+                    upperGroup.items[upper ^ 1].template second<Height>();
+                result.diagonals[k + 1] = Mask(rev >> (2 * shift)) & crossing;
+                result.paths[k + 1] = static_cast<Mask>(rev >> 36);
                 result.size += 2 * unsigned(valid);
               } else {
                 result.size += unsigned(valid);
@@ -412,27 +397,54 @@ struct StripSearchNormal {
     }
   }
 
-  static Mask nextSet(Mask set) {
+  __attribute__((always_inline)) static inline Mask nextSet(Mask set) {
     const Mask bit = set & (0u - set);
     const Mask carry = set + bit;
     return carry | (((carry ^ set) >> 2) >> ctz32(bit));
   }
 
-  void run(PendingNormalOrbits<N>& pending) {
-    for (int i = 0; i < N; ++i) {
-      for (int j = i + 1; j < N; ++j) {
-        const Mask pair = (1u << i) | (1u << j);
-        if constexpr (N != 12) {
-          index[pair] = static_cast<std::uint8_t>(++groupCount);
-          groups[groupCount].size = 0;
-        }
-        for (int k = j + 1; k < N; ++k) {
-          index[pair | (1u << k)] = static_cast<std::uint8_t>(++groupCount);
-          groups[groupCount].size = 0;
+  template <int Bits>
+  __attribute__((always_inline)) inline void buildTable(Word* table, const Word* src) {
+    table[0] = 0;
+    for (int bit = 0; bit < Bits; ++bit) {
+      const Word p = src[bit];
+      const unsigned span = 1u << bit;
+      for (unsigned m = 0; m < span; ++m) table[span + m] = table[m] | p;
+    }
+  }
+
+  void indexUpperDiagonals(unsigned start, unsigned length) {
+    for (unsigned lane = 0; lane < 32; ++lane) planes[lane] = 0;
+    const unsigned lim0 = length < 32u ? length : 32u;
+    for (unsigned lane = 0; lane < lim0; ++lane) planes[lane] = top.diagonals[start + lane];
+    for (unsigned lane = 32u; lane < length; ++lane) {
+      planes[lane - 32u] |= Word(top.diagonals[start + lane]) << 32;
+    }
+    auto transpose = [&](unsigned width, Word mask) {
+      for (unsigned base = 0; base < 32; base += 2 * width) {
+        for (unsigned k = base; k < base + width; ++k) {
+          const Word swap = ((planes[k] >> width) ^ planes[k + width]) & mask;
+          planes[k] ^= swap << width;
+          planes[k + width] ^= swap;
         }
       }
-    }
-    generateShortStrips(0, 0, 0, 0, 0, 0);
+    };
+    transpose(1, 0x5555555555555555ull);
+    transpose(2, 0x3333333333333333ull);
+    transpose(4, 0x0f0f0f0f0f0f0f0full);
+    transpose(8, 0x00ff00ff00ff00ffull);
+    transpose(16, 0x0000ffff0000ffffull);
+
+    buildTable<kBits0>(blk0, planes);
+    buildTable<kBits1>(blk1, planes + kShift1);
+    buildTable<kBits2>(blk2, planes + kShift2);
+    buildTable<kBits3>(blk3, planes + kShift3);
+  }
+
+  Results run() {
+    prepareShortStrips();
+    std::size_t orbitCount = 0;
+    std::size_t total = 0;
 
     for (Mask a = (1u << (N / 2)) - 1u; a < board; a = nextSet(a)) {
       const Mask b = board ^ a, m = reverseMask(a, N);
@@ -442,25 +454,22 @@ struct StripSearchNormal {
         if (b < a || (board ^ m) < a) continue;
         if (b != m) images |= (b == (board ^ m) ? 4u : 12u);
       }
-      std::array<Mask, N> centerImages{};
+      Mask centerImages[N]{};
       if constexpr (N % 2 != 0) {
         bool any = false;
         for (Mask cells = b; cells; cells &= cells - 1u) {
           const Mask q = cells & (0u - cells);
           const Mask lower = b ^ q, revLower = reverseMask(lower, N);
           const int c = ctz32(q), rev = N - 1 - c;
-          const std::array<Mask, 4> keys{
-              (a << 4) | Mask(c), (m << 4) | Mask(rev),
-              (lower << 4) | Mask(c), (revLower << 4) | Mask(rev)};
-          unsigned imageMask = 1u;
-          for (int i = 1; i < 4; ++i) {
-            if (keys[i] < keys[0]) {
-              imageMask = 0;
-              break;
+          const Mask key = (a << 4) | Mask(c);
+          unsigned imageMask = 0;
+          if (key <= ((m << 4) | Mask(rev)) && a < lower &&
+              key <= ((revLower << 4) | Mask(rev))) {
+            imageMask = 15u;
+            if (c == rev) {
+              imageMask = (a == m) ? 1u : 3u;
+              if (lower != m) imageMask |= (lower == revLower ? 4u : 12u);
             }
-            bool dup = false;
-            for (int j = 0; j < i; ++j) dup |= (keys[i] == keys[j]);
-            if (!dup) imageMask |= (1u << i);
           }
           centerImages[c] = imageMask;
           any |= (imageMask != 0);
@@ -469,53 +478,108 @@ struct StripSearchNormal {
       }
 
       buildHalf<N / 2>(a, top, N / 2);
+      if (top.size == 0) continue;
       buildHalf<N - N / 2>(b, bottom, 0);
-
-      const unsigned padded = (top.size + 7u) & ~7u;
-      for (unsigned k = top.size; k < padded; ++k) top.diagonals[k] = 0x7fffffffu;
+      if (bottom.size == 0) continue;
 
       const unsigned imgPop = static_cast<unsigned>(popcnt32(images));
-      for (unsigned j = 0; j < bottom.size; ++j) {
-        Mask imageMask = images;
-        if constexpr (N % 2 != 0) imageMask = centerImages[bottom.paths[j] & 15u];
-        if (!imageMask) continue;
-        const Mask attacks = bottom.diagonals[j];
-        const Word repeated = attacks | (Word(attacks) << 32);
-        constexpr Word highBits = 0x8000000080000000ull;
-        const Word prefix = (Word(bottom.paths[j]) << (4 * (N / 2))) |
-                            (Word(imageMask) << (4 * N));
-        const unsigned curPop = (N % 2 != 0) ? static_cast<unsigned>(popcnt32(imageMask)) : imgPop;
-
-        for (unsigned start = 0; start < top.size; start += 8) {
-          Word matches = 0;
-          for (unsigned pair = 0; pair < 4; ++pair) {
-            const unsigned k = start + 2 * pair;
-            const Word both = top.diagonals[k] | (Word(top.diagonals[k + 1]) << 32);
-            const Word overlap = both & repeated;
-            matches |= ((highBits - overlap) & highBits) >> (31 - pair);
+      for (unsigned start = 0; start < top.size; start += 64) {
+        const unsigned length = (top.size - start < 64u) ? (top.size - start) : 64u;
+        const Word valid = ~Word{0} >> (64 - length);
+        if (length <= 10 || bottom.size <= 6) {
+          for (unsigned j = 0; j < bottom.size; ++j) {
+            Mask imageMask = images;
+            if constexpr (N % 2 != 0) imageMask = centerImages[bottom.paths[j] & 15u];
+            if (!imageMask) continue;
+            const unsigned curPop = (N % 2 != 0) ? static_cast<unsigned>(popcnt32(imageMask)) : imgPop;
+            const Word prefix = (Word(bottom.paths[j]) << (4 * (N / 2))) |
+                                (Word(imageMask) << (4 * N));
+            const Mask rays = bottom.diagonals[j];
+            for (unsigned i = start; i < start + length; ++i) {
+              if (top.diagonals[i] & rays) continue;
+              orbits[orbitCount++] = prefix | top.paths[i];
+              total += curPop;
+            }
           }
+          continue;
+        }
+
+        indexUpperDiagonals(start, length);
+        for (unsigned j = 0; j < bottom.size; ++j) {
+          Mask imageMask = images;
+          if constexpr (N % 2 != 0) imageMask = centerImages[bottom.paths[j] & 15u];
+          if (!imageMask) continue;
+          const Mask rays = bottom.diagonals[j];
+          const Word conflicts =
+              blk0[rays & kMask0] |
+              blk1[(rays >> kShift1) & kMask1] |
+              blk2[(rays >> kShift2) & kMask2] |
+              blk3[rays >> kShift3];
+          Word matches = valid & ~conflicts;
+          if (!matches) continue;
+          const unsigned curPop = (N % 2 != 0) ? static_cast<unsigned>(popcnt32(imageMask)) : imgPop;
+          const Word prefix = (Word(bottom.paths[j]) << (4 * (N / 2))) |
+                              (Word(imageMask) << (4 * N));
           while (matches) {
             const Word bit = matches & (0ULL - matches);
-            const unsigned position = static_cast<unsigned>(ctz64(bit));
-            const unsigned lane = 2 * (position & 3u) + (position >> 5);
+            const unsigned lane = static_cast<unsigned>(ctz64(bit));
             matches ^= bit;
-            pending.add(top.paths[start + lane] | prefix);
-            pending.total += curPop;
+            orbits[orbitCount++] = prefix | top.paths[start + lane];
+            total += curPop;
           }
         }
       }
     }
+
+    Results results;
+    results.reserve(total);
+    int r0[N], r1[N], r2[N], r3[N];
+    constexpr int M = N - 1;
+    for (std::size_t idx = 0; idx < orbitCount; ++idx) {
+      Word path = orbits[idx];
+      const unsigned images = static_cast<unsigned>(path >> (4 * N));
+      if (images == 15u) {
+        for (int r = 0; r < N; ++r) {
+          const int c = static_cast<int>(path & 15u);
+          path >>= 4;
+          const int mc = M - c;
+          const int mr = M - r;
+          r0[r] = c;
+          r1[mr] = c;
+          r2[r] = mc;
+          r3[mr] = mc;
+        }
+        results.emplace_back(r0, r0 + N);
+        results.emplace_back(r1, r1 + N);
+        results.emplace_back(r2, r2 + N);
+        results.emplace_back(r3, r3 + N);
+      } else {
+        for (int r = 0; r < N; ++r) {
+          const int c = static_cast<int>(path & 15u);
+          path >>= 4;
+          r0[r] = c;
+          r1[M - r] = c;
+        }
+        results.emplace_back(r0, r0 + N);
+        if (images & 4u) results.emplace_back(r1, r1 + N);
+        if (images & 2u) {
+          for (int r = 0; r < N; ++r) {
+            r2[r] = M - r0[r];
+            r3[r] = M - r1[r];
+          }
+          results.emplace_back(r2, r2 + N);
+          if (images & 8u) results.emplace_back(r3, r3 + N);
+        }
+      }
+    }
+    return results;
   }
 };
 
 template <int N>
-Results runNormalStrip() {
-  PendingNormalOrbits<N> pending;
-  {
-    StripSearchNormal<N> search;
-    search.run(pending);
-  }
-  return pending.expand();
+__attribute__((noinline)) Results runNormalStrip() {
+  StripSearchFast<N> s;
+  return s.run();
 }
 
 }
